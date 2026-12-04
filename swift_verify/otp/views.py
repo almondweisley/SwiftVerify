@@ -27,13 +27,18 @@ class GenerateTokenView(View):
             return _error(str(exc), 400)
 
         try:
-            passphrase = services.issue_token(user_id, _client_ip(request))
+            services.issue_token(user_id, _client_ip(request))
         except services.RateLimited:
             return _error("Too many requests. Try again later.", 429)
+        except services.DeliveryFailed:
+            return _error("Couldn't send the passphrase. Try again later.", 503)
 
         return JsonResponse(
-            {"passphrase": passphrase, "expires_in_seconds": settings.OTP_TTL_SECONDS},
-            status=201,
+            {
+                "ok": True,
+                "message": "Passphrase sent. Check your email.",
+                "expires_in_seconds": settings.OTP_TTL_SECONDS,
+            }
         )
 
 

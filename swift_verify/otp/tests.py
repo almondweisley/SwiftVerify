@@ -4,6 +4,7 @@ from datetime import timedelta
 from unittest import mock
 
 from django.conf import settings
+from django.core import mail
 from django.test import SimpleTestCase, TestCase
 from django.urls import reverse
 from django.utils import timezone
@@ -23,6 +24,16 @@ def frozen(moment):
     return mock.patch("django.utils.timezone.now", return_value=moment)
 
 
+def emailed_passphrase():
+    """The passphrase in the most recent email (Django's test outbox)."""
+    return re.search(r"[a-z]+-[a-z]+-\d{2}", mail.outbox[-1].body)[0]
+
+
+def issue(user_id, ip_address=None):
+    services.issue_token(user_id, ip_address)
+    return emailed_passphrase()
+
+
 class PassphraseTests(SimpleTestCase):
     def test_passphrases_are_adjective_noun_number(self):
         for _ in range(50):
@@ -40,8 +51,31 @@ class PassphraseTests(SimpleTestCase):
 
 
 class IssueTokenTests(TestCase):
+    def test_emails_the_passphrase_to_the_user(self):
+        services.issue_token(USER)
+        self.assertEqual(len(mail.outbox), 1)
+        email = mail.outbox[0]
+        self.assertEqual(email.to, [USER])
+        self.assertEqual(email.from_email, settings.DEFAULT_FROM_EMAIL)
+        self.assertEqual(email.subject, "Your SwiftVerify passphrase")
+        self.assertIn(f"{settings.OTP_TTL_SECONDS} seconds", email.body)
+
+    def test_returns_nothing_so_callers_cannot_leak_the_passphrase(self):
+        self.assertIsNone(services.issue_token(USER))
+
+    def test_failed_email_burns_the_new_passphrase(self):
+        with mock.patch.object(services, "send_mail", side_effect=OSError("mail server down")):
+            with self.assertLogs("otp.services", "ERROR"):
+                with self.assertRaises(services.DeliveryFailed):
+                    services.issue_token(USER, "203.0.113.7")
+        self.assertTrue(OTPToken.objects.get().used)
+        self.assertEqual(
+            list(OTPAuditLog.objects.values_list("action", "ip_address")),
+            [("delivery_failed", "203.0.113.7")],
+        )
+
     def test_stores_only_an_argon2id_hash(self):
-        passphrase = services.issue_token(USER)
+        passphrase = issue(USER)
         token = OTPToken.objects.get()
         self.assertTrue(token.passphrase_hash.startswith("$argon2id$"))
         self.assertNotIn(passphrase, token.passphrase_hash)
@@ -49,12 +83,12 @@ class IssueTokenTests(TestCase):
     def test_passphrase_expires_after_ttl(self):
         start = timezone.now()
         with frozen(start):
-            services.issue_token(USER)
+            issue(USER)
         self.assertEqual(OTPToken.objects.get().expires_at, start + TTL)
 
     def test_new_passphrase_invalidates_the_previous_one(self):
-        first = services.issue_token(USER)
-        second = services.issue_token(USER)
+        first = issue(USER)
+        second = issue(USER)
         self.assertFalse(services.verify_token(USER, first))
         self.assertTrue(services.verify_token(USER, second))
         # Using the newer passphrase must not bring the older one back.
@@ -64,14 +98,15 @@ class IssueTokenTests(TestCase):
         start = timezone.now()
         with frozen(start):
             for _ in range(settings.OTP_ISSUE_LIMIT):
-                services.issue_token(USER)
+                issue(USER)
             with self.assertRaises(services.RateLimited):
-                services.issue_token(USER)
-            services.issue_token(OTHER_USER)  # other users are unaffected
+                issue(USER)
+            self.assertEqual(len(mail.outbox), settings.OTP_ISSUE_LIMIT)  # no email sent
+            issue(OTHER_USER)  # other users are unaffected
 
         window_over = start + timedelta(seconds=settings.OTP_ISSUE_WINDOW_SECONDS + 1)
         with frozen(window_over):
-            services.issue_token(USER)
+            issue(USER)
 
         self.assertEqual(
             OTPAuditLog.objects.filter(action=OTPAuditLog.Action.RATE_LIMITED).count(), 1
@@ -80,61 +115,61 @@ class IssueTokenTests(TestCase):
 
 class VerifyTokenTests(TestCase):
     def test_correct_passphrase_verifies(self):
-        passphrase = services.issue_token(USER)
+        passphrase = issue(USER)
         self.assertTrue(services.verify_token(USER, passphrase))
 
     def test_passphrase_is_single_use(self):
-        passphrase = services.issue_token(USER)
+        passphrase = issue(USER)
         self.assertTrue(services.verify_token(USER, passphrase))
         self.assertFalse(services.verify_token(USER, passphrase))
 
     def test_wrong_passphrase_fails(self):
-        services.issue_token(USER)
+        issue(USER)
         self.assertFalse(services.verify_token(USER, "wrong-guess-00"))
 
     def test_passphrase_works_until_it_expires(self):
         start = timezone.now()
         with frozen(start):
-            passphrase = services.issue_token(USER)
+            passphrase = issue(USER)
         with frozen(start + TTL - timedelta(seconds=1)):
             self.assertTrue(services.verify_token(USER, passphrase))
 
     def test_expired_passphrase_fails(self):
         start = timezone.now()
         with frozen(start):
-            passphrase = services.issue_token(USER)
+            passphrase = issue(USER)
         with frozen(start + TTL):
             self.assertFalse(services.verify_token(USER, passphrase))
 
     def test_passphrase_only_works_for_its_own_user(self):
-        passphrase = services.issue_token(USER)
-        services.issue_token(OTHER_USER)
+        passphrase = issue(USER)
+        issue(OTHER_USER)
         self.assertFalse(services.verify_token(OTHER_USER, passphrase))
 
     def test_unknown_user_fails(self):
         self.assertFalse(services.verify_token(USER, "violet-anchor-47"))
 
     def test_passphrase_is_burned_after_max_wrong_attempts(self):
-        passphrase = services.issue_token(USER)
+        passphrase = issue(USER)
         for _ in range(settings.OTP_MAX_ATTEMPTS):
             self.assertFalse(services.verify_token(USER, "wrong-guess-00"))
         self.assertTrue(OTPToken.objects.get().used)
         self.assertFalse(services.verify_token(USER, passphrase))
 
     def test_correct_passphrase_still_works_after_fewer_wrong_attempts(self):
-        passphrase = services.issue_token(USER)
+        passphrase = issue(USER)
         for _ in range(settings.OTP_MAX_ATTEMPTS - 1):
             services.verify_token(USER, "wrong-guess-00")
         self.assertTrue(services.verify_token(USER, passphrase))
 
     def test_parallel_guesses_cannot_exceed_the_attempt_limit(self):
         # Other requests have claimed every attempt but not finished yet.
-        passphrase = services.issue_token(USER)
+        passphrase = issue(USER)
         OTPToken.objects.update(attempts=settings.OTP_MAX_ATTEMPTS)
         self.assertFalse(services.verify_token(USER, passphrase))
 
     def test_only_one_of_two_simultaneous_correct_submissions_succeeds(self):
-        passphrase = services.issue_token(USER)
+        passphrase = issue(USER)
 
         def other_request_burns_it_first(passphrase_hash, candidate):
             OTPToken.objects.update(used=True)
@@ -144,7 +179,7 @@ class VerifyTokenTests(TestCase):
             self.assertFalse(services.verify_token(USER, passphrase))
 
     def test_every_event_is_audited(self):
-        passphrase = services.issue_token(USER, "203.0.113.7")
+        passphrase = issue(USER, "203.0.113.7")
         services.verify_token(USER, "wrong-guess-00", "203.0.113.7")
         services.verify_token(USER, passphrase, "203.0.113.7")
         events = list(OTPAuditLog.objects.order_by("id").values_list("action", "ip_address"))
@@ -167,14 +202,29 @@ class ApiTests(TestCase):
         )
 
     def generate(self, user_id=USER):
-        return self.post("generate", {"user_id": user_id}).json()["passphrase"]
+        self.assertEqual(self.post("generate", {"user_id": user_id}).status_code, 200)
+        return emailed_passphrase()
 
-    def test_generate_returns_passphrase_and_lifetime(self):
-        response = self.post("generate", {"user_id": USER})
-        self.assertEqual(response.status_code, 201)
-        body = response.json()
-        self.assertEqual(set(body), {"passphrase", "expires_in_seconds"})
-        self.assertEqual(body["expires_in_seconds"], settings.OTP_TTL_SECONDS)
+    def test_generate_emails_the_passphrase_instead_of_returning_it(self):
+        response = self.post("generate", {"user_id": f" {USER.upper()} "})
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            response.json(),
+            {
+                "ok": True,
+                "message": "Passphrase sent. Check your email.",
+                "expires_in_seconds": settings.OTP_TTL_SECONDS,
+            },
+        )
+        self.assertEqual(mail.outbox[0].to, [USER])
+        self.assertNotIn(emailed_passphrase().encode(), response.content)
+
+    def test_generate_returns_503_when_email_fails(self):
+        with mock.patch.object(services, "send_mail", side_effect=OSError("mail server down")):
+            with self.assertLogs("otp.services", "ERROR"):
+                response = self.post("generate", {"user_id": USER})
+        self.assertEqual(response.status_code, 503)
+        self.assertFalse(response.json()["ok"])
 
     def test_login_with_generated_passphrase(self):
         passphrase = self.generate()
@@ -232,6 +282,7 @@ class ApiTests(TestCase):
                 self.assertEqual(response.status_code, 400)
                 self.assertFalse(response.json()["ok"])
         self.assertFalse(OTPToken.objects.exists())
+        self.assertEqual(mail.outbox, [])
 
     def test_too_many_generate_requests_returns_429(self):
         for _ in range(settings.OTP_ISSUE_LIMIT):

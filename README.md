@@ -38,6 +38,13 @@ python manage.py runserver
 | `DJANGO_ALLOWED_HOSTS` | `localhost,127.0.0.1` | Comma-separated |
 | `DB_NAME` / `DB_USER` / `DB_PASSWORD` | `otp_db` / `otp_user` / empty | |
 | `DB_HOST` / `DB_PORT` | `localhost` / `5432` | |
+| `EMAIL_BACKEND` | SMTP; console when `DJANGO_DEBUG=true` | Console prints emails to the server output, which is handy locally |
+| `EMAIL_HOST` / `EMAIL_PORT` | `localhost` / `587` | Your SMTP provider |
+| `EMAIL_HOST_USER` / `EMAIL_HOST_PASSWORD` | empty | |
+| `EMAIL_USE_TLS` | `true` | STARTTLS |
+| `DEFAULT_FROM_EMAIL` | `SwiftVerify <no-reply@localhost>` | Sender address on passphrase emails |
+
+For local development, `DJANGO_DEBUG=true` is enough: passphrase emails are printed in the `runserver` output instead of being sent.
 
 The passphrase policy (lifetime, attempt limit, request limit) is set with the `OTP_*` values at the bottom of `swift_verify/otp_auth/settings.py`.
 
@@ -58,10 +65,10 @@ python manage.py test --settings=otp_auth.settings_test
 curl -X POST http://localhost:8000/otp/generate/ \
   -H "Content-Type: application/json" \
   -d '{"user_id": "evano@example.com"}'
-# 201 {"passphrase": "violet-anchor-47", "expires_in_seconds": 120}
+# 200 {"ok": true, "message": "Passphrase sent. Check your email.", "expires_in_seconds": 120}
 ```
 
-Issuing a new passphrase invalidates the user's previous one. Each user can request 5 passphrases per 10 minutes; after that the endpoint returns `429`.
+Emails a new passphrase (such as `violet-anchor-47`) to `user_id`. The passphrase is never returned in the response. Issuing a new passphrase invalidates the user's previous one. Each user can request 5 passphrases per 10 minutes; after that the endpoint returns `429`. If the email can't be sent, the new passphrase is discarded and the endpoint returns `503`.
 
 ### `POST /otp/verify/`
 
@@ -82,7 +89,7 @@ swift_verify/
 ├── otp_auth/            Django project: settings, URLs, WSGI
 └── otp/
     ├── models.py        OTPToken (hashed passphrase) and OTPAuditLog
-    ├── services.py      issue_token() and verify_token(): all the security logic
+    ├── services.py      issue_token() (creates and emails) and verify_token(): all the security logic
     ├── views.py         Thin JSON views over the services
     ├── wordlist.py      Words used to build passphrases
     └── tests.py
@@ -90,6 +97,7 @@ swift_verify/
 
 ## Known limitations
 
-- `/otp/generate/` returns the passphrase to whoever calls it and trusts the `user_id` in the request. Before real use, either put it behind authentication or send the passphrase to the user by email or SMS instead of returning it.
-- Rate limiting covers passphrase requests per user and guesses per passphrase. Limit requests per IP at the reverse proxy as well.
+- Anyone can ask for a passphrase to be emailed to any address. Only the owner of that inbox can use it, but the per-user limit is what stops the address being flooded. Limit requests per IP at the reverse proxy as well.
+- Failed sends count toward the per-user limit, so during a mail outage a user can be locked out of requesting passphrases for up to 10 minutes.
+- Emails are sent during the request, which waits for the mail server for up to 10 seconds (`EMAIL_TIMEOUT`).
 - Used and expired tokens are kept for auditing; nothing purges them yet.

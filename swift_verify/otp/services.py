@@ -3,18 +3,22 @@ Core OTP logic: issuing passphrases and verifying them.
 
 Views call into this module. Nothing here knows about HTTP.
 """
+import logging
 import secrets
 from datetime import timedelta
 
 from argon2 import PasswordHasher
 from argon2.exceptions import InvalidHashError, VerificationError
 from django.conf import settings
+from django.core.mail import send_mail
 from django.db import transaction
 from django.db.models import F
 from django.utils import timezone
 
 from .models import OTPAuditLog, OTPToken
 from .wordlist import ADJECTIVES, NOUNS
+
+logger = logging.getLogger(__name__)
 
 # Argon2id with argon2-cffi's recommended (RFC 9106) parameters.
 _hasher = PasswordHasher()
@@ -28,6 +32,10 @@ class RateLimited(Exception):
     """The user has requested too many passphrases recently."""
 
 
+class DeliveryFailed(Exception):
+    """The passphrase email couldn't be sent."""
+
+
 def generate_passphrase():
     """Return a random passphrase such as 'violet-anchor-47'."""
     adjective = secrets.choice(ADJECTIVES)
@@ -37,12 +45,15 @@ def generate_passphrase():
 
 def issue_token(user_id, ip_address=None):
     """
-    Create a passphrase for user_id and return it in plain text.
+    Create a passphrase for user_id and email it to that address.
 
-    Only its Argon2id hash is stored. Any passphrase the user already holds is
-    invalidated, so each user has at most one live passphrase. Raises
-    RateLimited once the user has requested OTP_ISSUE_LIMIT passphrases within
-    OTP_ISSUE_WINDOW_SECONDS.
+    The plain-text passphrase exists only in the email; only its Argon2id hash
+    is stored. Any passphrase the user already holds is invalidated, so each
+    user has at most one live passphrase.
+
+    Raises RateLimited once the user has requested OTP_ISSUE_LIMIT passphrases
+    within OTP_ISSUE_WINDOW_SECONDS, and DeliveryFailed if the email can't be
+    sent (the new passphrase is then burned).
     """
     now = timezone.now()
     window_start = now - timedelta(seconds=settings.OTP_ISSUE_WINDOW_SECONDS)
@@ -55,13 +66,23 @@ def issue_token(user_id, ip_address=None):
     passphrase_hash = _hasher.hash(passphrase)
     with transaction.atomic():
         OTPToken.objects.filter(user_id=user_id, used=False).update(used=True)
-        OTPToken.objects.create(
+        token = OTPToken.objects.create(
             user_id=user_id,
             passphrase_hash=passphrase_hash,
             expires_at=now + timedelta(seconds=settings.OTP_TTL_SECONDS),
         )
-        _log(user_id, OTPAuditLog.Action.ISSUED, ip_address)
-    return passphrase
+
+    # Sent after the transaction commits, so no database locks are held while
+    # waiting on the mail server.
+    try:
+        _send_passphrase(user_id, passphrase)
+    except OSError as exc:  # covers smtplib errors and connection failures
+        logger.exception("Couldn't send a passphrase email")
+        OTPToken.objects.filter(pk=token.pk).update(used=True)
+        _log(user_id, OTPAuditLog.Action.DELIVERY_FAILED, ip_address)
+        raise DeliveryFailed from exc
+
+    _log(user_id, OTPAuditLog.Action.ISSUED, ip_address)
 
 
 def verify_token(user_id, passphrase, ip_address=None):
@@ -92,6 +113,19 @@ def verify_token(user_id, passphrase, ip_address=None):
 
     _log(user_id, OTPAuditLog.Action.VERIFIED, ip_address)
     return True
+
+
+def _send_passphrase(user_id, passphrase):
+    send_mail(
+        subject="Your SwiftVerify passphrase",
+        message=(
+            f"Your one-time passphrase is:\n\n    {passphrase}\n\n"
+            f"It works once and expires in {settings.OTP_TTL_SECONDS} seconds.\n\n"
+            "If you didn't ask for this, you can ignore this email."
+        ),
+        from_email=None,  # DEFAULT_FROM_EMAIL
+        recipient_list=[user_id],
+    )
 
 
 def _claim_attempt(token, now):

@@ -16,10 +16,11 @@ class OTPToken(models.Model):
 
 
 class OTPAuditLog(models.Model):
-    """One row per issue, verification, failure or rate-limit event."""
+    """One row per issue, verification, failure, rate-limit or delivery-failure event."""
 
     class Action(models.TextChoices):
         ISSUED = "issued"
+        DELIVERY_FAILED = "delivery_failed"
         VERIFIED = "verified"
         FAILED = "failed"
         RATE_LIMITED = "rate_limited"

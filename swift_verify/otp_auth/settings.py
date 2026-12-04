@@ -53,6 +53,22 @@ TIME_ZONE = "UTC"
 USE_I18N = False
 USE_TZ = True
 
+# Email delivery of passphrases. With DEBUG on, emails are printed to the
+# console unless EMAIL_BACKEND says otherwise; with it off, they go out over SMTP.
+EMAIL_BACKEND = env(
+    "EMAIL_BACKEND",
+    "django.core.mail.backends.console.EmailBackend"
+    if DEBUG
+    else "django.core.mail.backends.smtp.EmailBackend",
+)
+EMAIL_HOST = env("EMAIL_HOST", "localhost")
+EMAIL_PORT = int(env("EMAIL_PORT", "587"))
+EMAIL_HOST_USER = env("EMAIL_HOST_USER", "")
+EMAIL_HOST_PASSWORD = env("EMAIL_HOST_PASSWORD", "")
+EMAIL_USE_TLS = env("EMAIL_USE_TLS", "true").lower() == "true"
+EMAIL_TIMEOUT = 10  # seconds; don't let a slow mail server hang requests
+DEFAULT_FROM_EMAIL = env("DEFAULT_FROM_EMAIL", "SwiftVerify <no-reply@localhost>")
+
 # One-time passphrase policy
 OTP_TTL_SECONDS = 120  # how long a passphrase stays valid
 OTP_MAX_ATTEMPTS = 5  # wrong guesses allowed before a passphrase is burned
