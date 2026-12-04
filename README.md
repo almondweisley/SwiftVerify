@@ -18,18 +18,24 @@ Requires Python 3.12+ and PostgreSQL.
 
 ```bash
 python -m venv .venv
-.venv/Scripts/activate          # Windows; use `source .venv/bin/activate` on macOS/Linux
+source .venv/Scripts/activate   # Git Bash on Windows; macOS/Linux: source .venv/bin/activate
 pip install -r requirements.txt
 
-# Create the database
-psql -U postgres -c "CREATE USER otp_user WITH PASSWORD 'yourpassword';"
-psql -U postgres -c "CREATE DATABASE otp_db OWNER otp_user;"
+# Create the database (CREATEDB lets `manage.py test` create a test database)
+psql -U postgres -h localhost -c "CREATE ROLE otp_user LOGIN CREATEDB PASSWORD 'yourpassword';"
+psql -U postgres -h localhost -c "CREATE DATABASE otp_db OWNER otp_user;"
 
-# Configure (see the table below), then:
-cd swift_verify
+# Configure: copy the example and fill in DJANGO_SECRET_KEY and DB_PASSWORD
+cd swift_verify                 # manage.py lives here, not in the repository root
+cp .env.example .env
+
 python manage.py migrate
 python manage.py runserver
 ```
+
+Settings are read from `swift_verify/.env`. Variables set in your shell override the file.
+
+> **Windows: "You don't have permission to access that port"** means Hyper-V/WSL has reserved the port (8000 often is). Check with `netsh interface ipv4 show excludedportrange protocol=tcp`, and run on a port outside those ranges, e.g. `python manage.py runserver 18080`.
 
 | Variable | Default | Notes |
 |---|---|---|

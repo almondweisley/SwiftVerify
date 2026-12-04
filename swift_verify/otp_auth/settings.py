@@ -1,19 +1,24 @@
 """
 Settings for the SwiftVerify OTP service.
 
-Everything environment-specific comes from environment variables, so no
-secrets live in the repository.
+Everything environment-specific comes from environment variables or a local
+.env file (see .env.example), so no secrets live in the repository.
 """
 import os
 from pathlib import Path
 
 from django.core.exceptions import ImproperlyConfigured
+from dotenv import load_dotenv
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 
+# Read swift_verify/.env if it exists. Variables already set in the real
+# environment take precedence over the file.
+load_dotenv(BASE_DIR / ".env")
+
 
 def env(name, default=None):
-    value = os.environ.get(name, default)
+    value = os.environ.get(name) or default  # an empty value counts as unset
     if value is None:
         raise ImproperlyConfigured(f"Set the {name} environment variable.")
     return value
